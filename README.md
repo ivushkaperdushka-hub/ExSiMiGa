@@ -11,17 +11,23 @@ plugins. It is meant to be an invisible utility you drop on a track and automate
 ## What it does
 
 - As soon as a **note-on** arrives, the gate opens (audio passes).
-- While **any** note is held, the gate stays open.
+- While **any** note is held, the gate stays open. Overlapping notes on the same
+  key are reference-counted, so a second note-on won't be dropped and the gate
+  stays open until *all* of them are released (default **poly** behaviour).
 - When the **last note is released**, the gate closes, shaped by the **Release**
   time — i.e. it cuts the signal as sharp as you've set the decay.
 - The **sustain pedal (CC 64)** is honored: notes held under sustain keep the
   gate open until the pedal is released.
 - **Invert** flips the open/closed state, so the gate instead *passes audio when
   no MIDI is playing* and mutes while notes are held.
+- **Mono** (default off) is the quirky "last-note-wins" mode: the gate closes on
+  *any* note-off, so overlapping notes only trigger a fresh attack — handy for
+  glitchy ideas.
 
 The gate is sample-accurate (note events are applied at their exact sample offset)
-and a tiny minimum time-constant is enforced so that even at **0 ms** it is
-click-free — fast, but without pops or other artefacts.
+and uses **linear** attack/release ramps with a 2 ms minimum enforced, so that
+even at **0 ms** it is completely click-free — fast, but without pops or spectral
+dirt.
 
 ## Parameters (all automatable)
 
@@ -30,6 +36,7 @@ click-free — fast, but without pops or other artefacts.
 | Attack  | 0 – 2000 ms  | 0 ms    | Open ramp when MIDI starts. |
 | Release | 0 – 2000 ms  | 0 ms    | Close ramp ("decay") when MIDI stops. |
 | Invert  | Off / On     | Off     | Flip open/closed state. |
+| Mono    | Off / On     | Off     | Off = poly (overlaps stay open). On = quirky mono (closes on any note-off). |
 
 Set Attack/Release to `0` for the sharpest, snappiest gating.
 

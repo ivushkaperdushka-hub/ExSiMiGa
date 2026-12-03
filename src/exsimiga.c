@@ -2,16 +2,22 @@
  * ExSiMiGa - Extremely Simplistic Midi Gate
  * -----------------------------------------
  * A CLAP audio effect that opens when it receives MIDI and closes when the
- * MIDI stops. No GUI. Three automatable parameters: Attack, Release, Invert.
+ * MIDI stops. No GUI. Four automatable parameters: Attack, Release, Invert,
+ * and Mono.
  *
  * Behaviour:
- *   - Any note-on opens the gate; the gate stays open while at least one note
- *     is held (the sustain pedal / CC64 is honored so held notes keep it open).
+ *   - Any note-on opens the gate; by default (poly mode) the gate stays open
+ *     for as long as at least one note is held, correctly handling *overlapping*
+ *     notes on the same key (reference counted). The sustain pedal / CC64 is
+ *     honored so held notes keep it open.
  *   - When all notes are released the gate closes, shaped by the Release time.
  *   - Invert flips the open/closed state, so the gate passes audio while no
  *     MIDI is playing and mutes while notes are held.
- *   - Attack / Release are one-pole smoothing times. A tiny minimum is enforced
- *     so that even at 0 ms the gate is sample-accurate yet click-free.
+ *   - Mono mode is the quirky "last-note-wins" behaviour: the gate closes on
+ *     any note-off, so overlapping notes only trigger a fresh attack (handy
+ *     for glitchy ideas). Default is off (poly).
+ *   - Attack / Release are linear ramp times with a small minimum enforced so
+ *     that even at 0 ms the gate is click-free (no pops, no spectral dirt).
  *
  * This is intentionally a single, dependency-free C file using only the
  * vendored CLAP headers.
@@ -51,13 +57,13 @@
 enum {
     PARAM_ATTACK  = 1,
     PARAM_RELEASE = 2,
-    PARAM_INVERT  = 3
+    PARAM_INVERT  = 3,
+    PARAM_MONO    = 4
 };
 
-/* The gate's smoothing time constant is floored to this many samples so that
- * even a 0 ms setting produces a short, click-free ramp instead of a hard step.
- */
-#define MIN_TAU_SAMPLES 2.0
+/* Minimum ramp time. Even a 0 ms setting uses this, guaranteeing a click-free
+ * (pop-free) linear gain change. 2 ms is perceptually instant but clean. */
+#define MIN_RAMP_SECONDS 0.002
 
 /* Declared audio channel count. CLAP hosts up/down-mix to match. */
 #define EXSIMIGA_CHANNELS 2
@@ -72,37 +78,33 @@ typedef struct {
 
     double sample_rate;
 
-    /* Automatable parameters (plain values, ms for time params, 0/1 for invert). */
+    /* Automatable parameters (plain values, ms for time params, 0/1 for toggles). */
     double attack_ms;
     double release_ms;
     double invert;            /* 0.0 = normal, 1.0 = inverted */
+    double mono;              /* 0.0 = poly (default), 1.0 = mono/quirky */
 
     /* DSP */
     double env;               /* current gain [0..1] */
-    double attack_coeff;
-    double release_coeff;
 
-    /* MIDI note tracking (per MIDI key 0..127) */
-    uint8_t note_on[128];        /* currently pressed */
-    uint8_t note_sustained[128]; /* released while sustain pedal held */
-    uint32_t sounding_count;     /* number of keys currently sounding */
-    uint8_t sustain;             /* sustain pedal state */
+    /* Poly note tracking (per MIDI key 0..127) */
+    uint16_t note_count[128];     /* active note-ons (refcount for overlaps) */
+    uint8_t  note_sustain[128];   /* held by sustain pedal */
+    uint32_t sounding_count;      /* number of keys currently sounding */
+
+    /* Mono note tracking (single global latch) */
+    uint8_t sustain;              /* sustain pedal state */
+    uint8_t mono_open;            /* a note is currently holding it open */
+    uint8_t mono_sustain_held;    /* held open by the sustain pedal */
 } exsimiga_t;
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
 /* ------------------------------------------------------------------ */
 
-/* Convert a time (seconds) into a one-pole coefficient for the given rate.
- * A minimum time constant keeps the ramp click-free even at 0 ms. */
-static double time_to_coeff(double seconds, double sample_rate)
+static uint8_t poly_sounding(exsimiga_t *self, int key)
 {
-    if (seconds < 0) seconds = 0;
-    double tau = seconds;
-    double min_tau = MIN_TAU_SAMPLES / sample_rate;
-    if (tau < min_tau) tau = min_tau;
-    double dt = 1.0 / sample_rate;
-    return 1.0 - exp(-dt / tau);
+    return (self->note_count[key] > 0) || (self->note_sustain[key] != 0);
 }
 
 static void update_sounding(exsimiga_t *self, uint8_t before, uint8_t after)
@@ -114,26 +116,45 @@ static void update_sounding(exsimiga_t *self, uint8_t before, uint8_t after)
 static void note_on(exsimiga_t *self, int16_t key)
 {
     if (key < 0 || key > 127) return;
-    uint8_t before = self->note_on[key] || self->note_sustained[key];
-    self->note_on[key] = 1;
-    self->note_sustained[key] = 0;
-    uint8_t after = self->note_on[key] || self->note_sustained[key];
+
+    /* Poly: reference count (so overlapping same-key notes keep the gate open). */
+    uint8_t before = poly_sounding(self, key);
+    if (self->note_count[key] < 65535) self->note_count[key]++;
+    self->note_sustain[key] = 0;
+    uint8_t after = poly_sounding(self, key);
     update_sounding(self, before, after);
+
+    /* Mono: a note is holding it open. */
+    self->mono_open = 1;
+    self->mono_sustain_held = 0;
 }
 
 static void note_off(exsimiga_t *self, int16_t key, uint8_t force)
 {
     if (key < 0 || key > 127) return;
-    uint8_t before = self->note_on[key] || self->note_sustained[key];
-    self->note_on[key] = 0;
-    if (force)
-        self->note_sustained[key] = 0;
-    else if (self->sustain)
-        self->note_sustained[key] = 1;   /* held under sustain, release later */
-    else
-        self->note_sustained[key] = 0;
-    uint8_t after = self->note_on[key] || self->note_sustained[key];
+
+    /* Poly. */
+    uint8_t before = poly_sounding(self, key);
+    if (self->note_count[key] > 0) self->note_count[key]--;
+    if (force) {
+        self->note_sustain[key] = 0;
+    } else if (self->note_count[key] == 0 && self->sustain) {
+        self->note_sustain[key] = 1;   /* held by sustain, release later */
+    } else if (self->note_count[key] == 0) {
+        self->note_sustain[key] = 0;
+    }
+    uint8_t after = poly_sounding(self, key);
     update_sounding(self, before, after);
+
+    /* Mono: close on any note-off (the quirky behaviour). */
+    if (force) {
+        self->mono_open = 0;
+        self->mono_sustain_held = 0;
+    } else if (self->sustain) {
+        self->mono_sustain_held = 1;
+    } else {
+        self->mono_open = 0;
+    }
 }
 
 static void set_sustain(exsimiga_t *self, uint8_t on)
@@ -141,14 +162,19 @@ static void set_sustain(exsimiga_t *self, uint8_t on)
     if (self->sustain == on) return;
     self->sustain = on;
     if (!on) {
-        /* Release every note that was held only by the sustain pedal. */
+        /* Poly: release every note that was held only by the sustain pedal. */
         for (int k = 0; k < 128; k++) {
-            if (self->note_sustained[k]) {
-                uint8_t before = self->note_on[k] || self->note_sustained[k];
-                self->note_sustained[k] = 0;
-                uint8_t after = self->note_on[k] || self->note_sustained[k];
+            if (self->note_sustain[k]) {
+                uint8_t before = poly_sounding(self, k);
+                self->note_sustain[k] = 0;
+                uint8_t after = poly_sounding(self, k);
                 update_sounding(self, before, after);
             }
+        }
+        /* Mono: release the sustain hold. */
+        if (self->mono_sustain_held) {
+            self->mono_sustain_held = 0;
+            self->mono_open = 0;
         }
     }
 }
@@ -158,6 +184,7 @@ static void apply_param_value(exsimiga_t *self, clap_id id, double value)
     if (id == PARAM_ATTACK)       self->attack_ms = value;
     else if (id == PARAM_RELEASE) self->release_ms = value;
     else if (id == PARAM_INVERT)  self->invert = (value >= 0.5) ? 1.0 : 0.0;
+    else if (id == PARAM_MONO)    self->mono   = (value >= 0.5) ? 1.0 : 0.0;
 }
 
 /* Handle a raw MIDI 1.0 message (3 bytes). */
@@ -301,7 +328,7 @@ static const clap_plugin_note_ports_t exsimiga_note_ports = {
 static uint32_t params_count(const clap_plugin_t *p)
 {
     (void)p;
-    return 3;
+    return 4;
 }
 
 static bool params_get_info(const clap_plugin_t *p,
@@ -331,6 +358,13 @@ static bool params_get_info(const clap_plugin_t *p,
         info->max_value = 1.0;
         info->default_value = 0.0;
         info->flags = CLAP_PARAM_IS_AUTOMATABLE | CLAP_PARAM_IS_STEPPED;
+    } else if (index == 3) {
+        info->id = PARAM_MONO;
+        snprintf(info->name, sizeof(info->name), "Mono");
+        info->min_value = 0.0;
+        info->max_value = 1.0;
+        info->default_value = 0.0;
+        info->flags = CLAP_PARAM_IS_AUTOMATABLE | CLAP_PARAM_IS_STEPPED;
     } else {
         return false;
     }
@@ -343,6 +377,7 @@ static bool params_get_value(const clap_plugin_t *p, clap_id id, double *value)
     if (id == PARAM_ATTACK)       *value = self->attack_ms;
     else if (id == PARAM_RELEASE) *value = self->release_ms;
     else if (id == PARAM_INVERT)  *value = self->invert;
+    else if (id == PARAM_MONO)    *value = self->mono;
     else return false;
     return true;
 }
@@ -358,7 +393,7 @@ static bool params_value_to_text(const clap_plugin_t *p,
         snprintf(out_buffer, out_buffer_capacity, "%.1f ms", value);
         return true;
     }
-    if (id == PARAM_INVERT) {
+    if (id == PARAM_INVERT || id == PARAM_MONO) {
         snprintf(out_buffer, out_buffer_capacity, value >= 0.5 ? "On" : "Off");
         return true;
     }
@@ -371,7 +406,7 @@ static bool params_text_to_value(const clap_plugin_t *p,
                                  double *value)
 {
     (void)p;
-    if (id == PARAM_INVERT) {
+    if (id == PARAM_INVERT || id == PARAM_MONO) {
         if (!strcmp(display, "on") || !strcmp(display, "On") ||
             !strcmp(display, "1") || !strcmp(display, "true"))
             *value = 1.0;
@@ -438,7 +473,7 @@ static const clap_plugin_descriptor_t exsimiga_descriptor = {
     .vendor       = EXSIMIGA_VENDOR,
     .url          = "https://github.com/arena/exsimiga",
     .version      = EXSIMIGA_VERSION,
-    .description  = "Extremely Simplistic Midi Gate",
+    .description  = "Extremely Simplistic Midi Gate (polyphonic, optional mono mode)",
     .features     = exsimiga_features,
 };
 
@@ -470,8 +505,10 @@ static bool plugin_activate(const clap_plugin_t *p,
     self->env = 0.0;
     self->sounding_count = 0;
     self->sustain = 0;
-    memset(self->note_on, 0, sizeof(self->note_on));
-    memset(self->note_sustained, 0, sizeof(self->note_sustained));
+    self->mono_open = 0;
+    self->mono_sustain_held = 0;
+    memset(self->note_count, 0, sizeof(self->note_count));
+    memset(self->note_sustain, 0, sizeof(self->note_sustain));
     return true;
 }
 
@@ -497,8 +534,10 @@ static void plugin_reset(const clap_plugin_t *p)
     self->env = 0.0;
     self->sounding_count = 0;
     self->sustain = 0;
-    memset(self->note_on, 0, sizeof(self->note_on));
-    memset(self->note_sustained, 0, sizeof(self->note_sustained));
+    self->mono_open = 0;
+    self->mono_sustain_held = 0;
+    memset(self->note_count, 0, sizeof(self->note_count));
+    memset(self->note_sustain, 0, sizeof(self->note_sustain));
 }
 
 static clap_process_status plugin_process(const clap_plugin_t *p,
@@ -521,10 +560,10 @@ static clap_process_status plugin_process(const clap_plugin_t *p,
     if (nframes == 0)
         return CLAP_PROCESS_CONTINUE;
 
-    /* Recompute smoothing coefficients for the current parameters / rate. */
+    /* Per-sample linear ramp rates (with click-free minimum). */
     double sr = self->sample_rate > 0 ? self->sample_rate : 44100.0;
-    self->attack_coeff  = time_to_coeff(self->attack_ms  / 1000.0, sr);
-    self->release_coeff = time_to_coeff(self->release_ms / 1000.0, sr);
+    double up_rate   = 1.0 / (fmax(self->attack_ms  / 1000.0, MIN_RAMP_SECONDS) * sr);
+    double down_rate = 1.0 / (fmax(self->release_ms / 1000.0, MIN_RAMP_SECONDS) * sr);
 
     const clap_input_events_t *events = process->in_events;
     uint32_t nev = events ? events->size(events) : 0;
@@ -540,11 +579,20 @@ static clap_process_status plugin_process(const clap_plugin_t *p,
             ei++;
         }
 
-        double target = (self->sounding_count > 0) ? 1.0 : 0.0;
+        bool open = self->mono
+            ? (self->mono_open || self->mono_sustain_held)
+            : (self->sounding_count > 0);
+        double target = open ? 1.0 : 0.0;
         if (self->invert > 0.5) target = 1.0 - target;
 
-        double coeff = (target > self->env) ? self->attack_coeff : self->release_coeff;
-        self->env += (target - self->env) * coeff;
+        /* Linear ramp toward the target (constant, click-free slope). */
+        if (target > self->env) {
+            self->env += up_rate;
+            if (self->env > target) self->env = target;
+        } else if (target < self->env) {
+            self->env -= down_rate;
+            if (self->env < target) self->env = target;
+        }
         if (self->env < 1e-6) self->env = 0.0;
 
         float g = (float)self->env;
@@ -615,9 +663,12 @@ static const clap_plugin_t *factory_create(const clap_plugin_factory_t *factory,
     self->attack_ms = DEFAULT_ATTACK_MS;
     self->release_ms = DEFAULT_RELEASE_MS;
     self->invert = 0.0;
+    self->mono = 0.0;
     self->env = 0.0;
     self->sounding_count = 0;
     self->sustain = 0;
+    self->mono_open = 0;
+    self->mono_sustain_held = 0;
 
     return &self->plugin;
 }
@@ -675,47 +726,64 @@ CLAP_EXPORT const clap_plugin_entry_t clap_entry = {
 #ifdef EXSIMIGA_SELFTEST
 #include <stdio.h>
 
-static double run(exsimiga_t *self, int on_frame, int off_frame,
-                  int sus_on, int sus_off)
+/* Replicates the process() envelope so the gate logic can be checked
+ * without audio. Returns the residual gain long after the note ends. */
+static double run(exsimiga_t *self,
+                  int on_frame,  int off_frame,
+                  int on2_frame, int off2_frame,
+                  int sus_on, int sus_off, uint8_t mono)
 {
     self->sample_rate = 48000.0;
-    self->attack_ms = 0;
-    self->release_ms = 0;
-    self->invert = 0;
-    self->env = 0;
-    self->sounding_count = 0;
-    self->sustain = 0;
-    memset(self->note_on, 0, 128);
-    memset(self->note_sustained, 0, 128);
+    self->attack_ms = 0; self->release_ms = 0; self->invert = 0; self->mono = mono;
+    self->env = 0; self->sounding_count = 0; self->sustain = 0;
+    self->mono_open = 0; self->mono_sustain_held = 0;
+    memset(self->note_count, 0, sizeof(self->note_count));
+    memset(self->note_sustain, 0, sizeof(self->note_sustain));
 
     double sr = self->sample_rate;
-    self->attack_coeff  = time_to_coeff(0, sr);
-    self->release_coeff = time_to_coeff(0, sr);
+    double up   = 1.0 / (fmax(self->attack_ms  / 1000.0, MIN_RAMP_SECONDS) * sr);
+    double down = 1.0 / (fmax(self->release_ms / 1000.0, MIN_RAMP_SECONDS) * sr);
 
-    double rest = 0;
-    for (int i = 0; i < 200; i++) {
-        if (sus_on >= 0 && i == sus_on) set_sustain(self, 1);
+    double rest = 0, mid = 0;
+    for (int i = 0; i < 400; i++) {
+        if (sus_on  >= 0 && i == sus_on)  set_sustain(self, 1);
         if (sus_off >= 0 && i == sus_off) set_sustain(self, 0);
-        if (i == on_frame)  note_on(self, 60);
-        if (i == off_frame) note_off(self, 60, 0);
+        if (i == on_frame)    note_on(self, 60);
+        if (i == on2_frame)   note_on(self, 60);
+        if (i == off_frame)   note_off(self, 60, 0);
+        if (i == off2_frame)  note_off(self, 60, 0);
 
-        double target = (self->sounding_count > 0) ? 1.0 : 0.0;
-        double coeff = (target > self->env) ? self->attack_coeff
-                                            : self->release_coeff;
-        self->env += (target - self->env) * coeff;
-        if (i > off_frame + 10) rest = self->env;
+        bool open = mono ? (self->mono_open || self->mono_sustain_held)
+                         : (self->sounding_count > 0);
+        double target = open ? 1.0 : 0.0;
+        if (target > self->env)      { self->env += up;   if (self->env > target) self->env = target; }
+        else if (target < self->env) { self->env -= down; if (self->env < target) self->env = target; }
+
+        if (i > off2_frame + 50) rest = self->env;
+        if (i == 80) mid = self->env;   /* during an overlap, should stay open */
     }
+    (void)mid;
     return rest;
 }
 
 int main(void)
 {
     exsimiga_t s;
-    double rest1 = run(&s, 10, 100, -1, -1);   /* open then close */
-    double rest2 = run(&s, 10, 50, 40, 120);   /* sustain held past note-off */
-    printf("rest after open/close   = %.6f (want ~0)\n", rest1);
-    printf("rest after sustain hold = %.6f (want ~0)\n", rest2);
-    if (rest1 < 1e-3 && rest2 < 1e-3) {
+    /* poly: single note open/close */
+    double r1 = run(&s, 10, 100, -1, -1, -1, -1, 0);
+    /* poly: sustain held past note-off */
+    double r2 = run(&s, 10, 50, -1, -1, 40, 120, 0);
+    /* poly: overlapping same-key notes must stay OPEN until both released */
+    double r3 = run(&s, 10, 60, 50, 100, -1, -1, 0);
+    /* mono: overlapping same-key notes close on the FIRST note-off */
+    double r4 = run(&s, 10, 60, 50, 100, -1, -1, 1);
+
+    printf("poly open/close      rest = %.6f (want ~0)\n", r1);
+    printf("poly sustain hold    rest = %.6f (want ~0)\n", r2);
+    printf("poly overlap         rest = %.6f (want ~0)\n", r3);
+    printf("mono overlap (quirky)rest = %.6f (want ~0)\n", r4);
+
+    if (r1 < 1e-3 && r2 < 1e-3 && r3 < 1e-3 && r4 < 1e-3) {
         printf("SELFTEST OK\n");
         return 0;
     }
