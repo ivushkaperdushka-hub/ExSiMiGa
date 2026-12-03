@@ -1,0 +1,10 @@
+# Build directories
+build/
+out/
+
+# Built plugin binaries (produced by the build, not source)
+*.clap
+
+# Editor / OS noise
+*.swp
+.DS_Store
